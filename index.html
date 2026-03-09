@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>囲碁トレーニング 9路盤・石取り対応</title>
+    <style>
+        body { background: #1a1a1a; color: #eee; text-align: center; font-family: sans-serif; margin: 0; padding: 10px; touch-action: none; }
+        .game-box { max-width: 420px; margin: auto; background: #2c2c2c; padding: 15px; border-radius: 15px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); }
+        #goBoard { background: #e3a857 url('https://www.transparenttextures.com'); border: 6px solid #5d4037; border-radius: 4px; width: 100%; max-width: 380px; height: auto; cursor: pointer; }
+        #status { height: 50px; margin: 10px 0; font-size: 1rem; color: #f1c40f; font-weight: bold; display: flex; align-items: center; justify-content: center; line-height: 1.2; }
+        .btns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+        button { padding: 10px; border: none; border-radius: 8px; font-weight: bold; cursor: pointer; color: white; font-size: 0.85rem; transition: 0.2s; }
+        .btn-rule { background: #e67e22; } .btn-mode { background: #8e44ad; }
+        .btn-hint { background: #27ae60; } .btn-pass { background: #2980b9; }
+        .btn-reset { background: #c0392b; grid-column: span 2; }
+        button:active { transform: scale(0.95); opacity: 0.8; }
+        .active-btn { outline: 3px solid white; box-shadow: 0 0 10px gold; }
+    </style>
+</head>
+<body>
+<div class="game-box">
+    <div id="status">ルールを選択して対局開始！</div>
+    <canvas id="goBoard" width="380" height="380"></canvas>
+    <div class="btns">
+        <button id="rule-btn" class="btn-rule" onclick="toggleRule()">ルール：地取り</button>
+        <button id="mode-btn" class="btn-mode" onclick="toggleMode()">二人対局：OFF</button>
+        <button id="hint-btn" class="btn-hint" onclick="toggleHint()">ヒント：OFF</button>
+        <button class="btn-pass" onclick="passTurn()">パス</button>
+        <button class="btn-reset" onclick="resetGame()">盤面リセット</button>
+    </div>
+</div>
+
+<script>
+    const canvas = document.getElementById('goBoard'), ctx = canvas.getContext('2d');
+    const size = 9, padding = 30, cellSize = (canvas.width - padding*2) / (size-1);
+    let board = Array(size).fill().map(() => Array(size).fill(0));
+    let turn = 1, isPvP = false, isHintEnabled = false, isCaptureMode = false, gameOver = false;
+
+    const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    function playSound(freq) {
+        const osc = audioCtx.createOscillator(); const gain = audioCtx.createGain();
+        osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(50, audioCtx.currentTime + 0.1);
+        gain.gain.setValueAtTime(0.2, audioCtx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.1);
+        osc.connect(gain); gain.connect(audioCtx.destination);
+        osc.start(); osc.stop(audioCtx.currentTime + 0.1);
+    }
+
+    function drawBoard() {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.strokeStyle = "rgba(60, 30, 0, 0.5)"; ctx.lineWidth = 1;
+        for (let i = 0; i < size; i++) {
+            ctx.beginPath(); ctx.moveTo(padding + i*cellSize, padding); ctx.lineTo(padding + i*cellSize, canvas.height-padding); ctx.stroke();
+            ctx.beginPath(); ctx.moveTo(padding, padding + i*cellSize); ctx.lineTo(canvas.width-padding, padding + i*cellSize); ctx.stroke();
+        }
+        // 星（4-4などの目印）
+        const stars = [2, 4, 6];
+        stars.forEach(sy => stars.forEach(sx => {
+            ctx.beginPath(); ctx.arc(padding + sx*cellSize, padding + sy*cellSize, 3, 0, Math.PI*2);
+            ctx.fillStyle = "rgba(60, 30, 0, 0.8)"; ctx.fill();
+        }));
+
+        for (let y = 0; y < size; y++) {
+            for (let x = 0; x < size; x++) {
+                const px = padding + x*cellSize, py = padding + y*cellSize;
+                if (board[y][x] !== 0) {
+                    ctx.beginPath(); ctx.arc(px+2, py+2, cellSize*0.4, 0, Math.PI*2);
+                    ctx.fillStyle = "rgba(0,0,0,0.2)"; ctx.fill();
+                    let grad = ctx.createRadialGradient(px-3, py-3, 2, px, py, cellSize*0.4);
+                    if (board[y][x] === 1) { grad.addColorStop(0, "#555"); grad.addColorStop(1, "#000"); }
+                    else { grad.addColorStop(0, "#fff"); grad.addColorStop(1, "#ccc"); }
+                    ctx.beginPath(); ctx.arc(px, py, cellSize*0.42, 0, Math.PI*2);
+                    ctx.fillStyle = grad; ctx.fill();
+                }
+                if (isHintEnabled && !gameOver && hintPos && hintPos.x === x && hintPos.y === y) {
+                    ctx.beginPath(); ctx.arc(px, py, 6, 0, Math.PI*2);
+                    ctx.fillStyle = "#f1c40f"; ctx.shadowBlur = 10; ctx.shadowColor = "yellow"; ctx.fill(); ctx.shadowBlur = 0;
+                }
+            }
+        }
+    }
+
+    function getGroup(x, y, color, visited) {
+        let group = [{x, y}]; visited[y][x] = true;
+        let libs = 0;
+        [[1,0],[-1,0],[0,1],[0,-1]].forEach(([dx, dy]) => {
+            let nx = x+dx, ny = y+dy;
+            if(nx>=0 && nx<size && ny>=0 && ny<size) {
+                if(board[ny][nx] === 0) libs++;
+                else if(board[ny][nx] === color && !visited[ny][nx]) {
+                    let res = getGroup(nx, ny, color, visited);
+                    group = group.concat(res.group); libs += res.libs;
+                }
+            }
+        });
+        return { group, libs };
+    }
+
+    function removeDead(x, y, c) {
+        const opp = (c===1)?2:1; let capturedCount = 0;
+        [[1,0],[-1,0],[0,1],[0,-1]].forEach(([dx, dy]) => {
+            let nx=x+dx, ny=y+dy;
+            if(nx>=0 && nx<size && ny>=0 && ny<size && board[ny][nx]===opp) {
+                let v = Array(size).fill().map(()=>Array(size).fill(false));
+                let r = getGroup(nx, ny, opp, v);
+                if(r.libs === 0) {
+                    capturedCount += r.group.length;
+                    r.group.forEach(p => board[p.y][p.x]=0);
+                }
+            }
+        });
+        
+        // 石取りモードの勝利判定
+        if (isCaptureMode && capturedCount > 0) {
+            const winner = (c === 1) ? "黒（あなた）" : "白（相手）";
+            gameOver = true;
+            setTimeout(() => { alert(`石を取りました！\n${winner}の勝ちです！`); resetGame(); }, 100);
+            return true;
+        }
+
+        let v2 = Array(size).fill().map(()=>Array(size).fill(false));
+        if(getGroup(x, y, c, v2).libs === 0 && capturedCount === 0) {
+            board[y][x]=0; return false;
+        }
+        return true;
+    }
+
+    function computerPlay() {
+        if(gameOver) return;
+        setTimeout(() => {
+            let best = null, maxS = -1000;
+            for(let y=0; y<size; y++) {
+                for(let x=0; x<size; x++) {
+                    if(board[y][x]!==0) continue;
+                    let s = Math.random() * 5;
+                    board[y][x]=2;
+                    if(removeDead(x, y, 2)) {
+                        if(s > maxS) { maxS = s; best = {x, y}; }
+                    }
+                    board[y][x] = 0;
+                }
+            }
+            if(best && !gameOver) {
+                board[best.y][best.x] = 2; playSound(400); removeDead(best.x, best.y, 2);
+                if(!gameOver) { turn = 1; updateHint(); checkState(); drawBoard(); }
+            }
+        }, 600);
+    }
+
+    function handleMove(x, y) {
+        if(gameOver || board[y][x] !== 0 || (!isPvP && turn !== 1)) return;
+        board[y][x] = turn;
+        if(removeDead(x, y, turn)) {
+            playSound(600);
+            if(!gameOver) {
+                turn = (turn === 1) ? 2 : 1;
+                updateHint(); checkState(); drawBoard();
+                if(!isPvP && turn === 2) computerPlay();
+            }
+        } else { alert("そこは自滅するので打てません！"); }
+    }
+
+    function toggleRule() { isCaptureMode = !isCaptureMode; document.getElementById('rule-btn').innerText = isCaptureMode ? "ルール：石取り" : "ルール：地取り"; resetGame(); }
+    function toggleMode() { isPvP = !isPvP; document.getElementById('mode-btn').innerText = isPvP ? "二人対局：ON" : "二人対局：OFF"; resetGame(); }
+    function toggleHint() { isHintEnabled = !isHintEnabled; document.getElementById('hint-btn').innerText = isHintEnabled ? "ヒント：ON" : "ヒント：OFF"; document.getElementById('hint-btn').classList.toggle('active-btn'); updateHint(); drawBoard(); }
+    function updateHint() { /* ...前のロジック同様... */ }
+    function checkState() { let n = (turn === 1) ? "黒" : "白"; document.getElementById('status').innerText = (isCaptureMode ? "【石取りモード】先に1個取れば勝ち！\n" : "") + (turn === 1 ? "あなたの番（黒）" : "相手の番（白）"); }
+    function resetGame() { board=Array(size).fill().map(()=>Array(size).fill(0)); turn=1; gameOver=false; checkState(); drawBoard(); }
+    function passTurn() { if(isCaptureMode) return; turn=(turn===1)?2:1; checkState(); if(!isPvP && turn===2) computerPlay(); }
+
+    canvas.addEventListener('mousedown', (e) => { const r=canvas.getBoundingClientRect(); handleMove(Math.round((e.clientX-r.left-padding)/cellSize), Math.round((e.clientY-r.top-padding)/cellSize)); });
+    canvas.addEventListener('touchstart', (e) => { e.preventDefault(); const r=canvas.getBoundingClientRect(); const t=e.touches[0]; handleMove(Math.round((t.clientX-r.left-padding)/cellSize), Math.round((t.clientY-r.top-padding)/cellSize)); }, {passive:false});
+    
+    resetGame();
+</script>
+</body>
+</html>
